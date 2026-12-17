@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhysAR — дифракция в дополненной реальности</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; font-family: system-ui, sans-serif; color: #fff; background: radial-gradient(circle at 50% 30%, #2a2f55, #0b0d1c); }
+  #video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; display: none; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  .bar { position: fixed; top: 0; left: 0; right: 0; display: flex; gap: 8px; padding: 10px; flex-wrap: wrap; background: rgba(0,0,0,.45); backdrop-filter: blur(6px); z-index: 5; }
+  button { border: 0; border-radius: 10px; padding: 9px 14px; font-size: 14px; background: #3a3f78; color: #fff; cursor: pointer; }
+  button.active { background: #ff8a3d; }
+  button:hover { filter: brightness(1.15); }
+  #objBtns { display: none; gap: 8px; }
+  #status { position: fixed; top: 62px; left: 10px; right: 10px; text-align: center; font-size: 14px; z-index: 4; text-shadow: 0 1px 4px #000; pointer-events: none; }
+  #info { position: fixed; left: 10px; right: 10px; bottom: 10px; max-height: 45vh; overflow: auto; padding: 14px; border-radius: 14px; background: rgba(0,0,0,.65); backdrop-filter: blur(6px); z-index: 6; display: none; max-width: 560px; margin: 0 auto; }
+  #info.open { display: block; }
+  #info h2 { font-size: 18px; margin-bottom: 6px; padding-right: 40px; }
+  #info p { font-size: 14px; line-height: 1.4; margin-bottom: 8px; opacity: .9; }
+  #formula { font-family: monospace; font-size: 15px; background: rgba(255,255,255,.1); padding: 6px 10px; border-radius: 8px; margin-bottom: 8px; display: inline-block; }
+  #parts { display: flex; flex-wrap: wrap; gap: 6px; }
+  #parts button { font-size: 13px; padding: 6px 10px; background: #50559a; }
+  #partDesc { font-size: 13px; margin-top: 8px; color: #ffd36b; min-height: 18px; }
+  #infoClose { position: absolute; top: 8px; right: 8px; padding: 3px 9px; }
+  #labels { position: fixed; inset: 0; pointer-events: none; z-index: 3; overflow: hidden; }
+  #lines { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
+  .label { position: absolute; left: 0; top: 0; padding: 3px 8px; font-size: 12px; border-radius: 8px; background: rgba(0,0,0,.65); border: 1px solid #ffd36b; white-space: nowrap; pointer-events: auto; cursor: pointer; display: none; }
+  .label:hover { background: #ffd36b; color: #000; }
+  #modal { position: fixed; inset: 0; background: rgba(0,0,0,.85); z-index: 10; display: none; overflow: auto; padding: 20px; }
+  #modal .grid { display: flex; flex-wrap: wrap; gap: 20px; justify-content: center; margin-top: 16px; }
+  #modal .card { background: #fff; color: #000; padding: 14px; border-radius: 12px; text-align: center; font-weight: 600; }
+  #modal .card div.qr { margin: 0 auto 8px; width: 200px; height: 200px; }
+  #dbg { position: fixed; left: 8px; right: 8px; bottom: 6px; font: 11px monospace; z-index: 20; background: rgba(0,0,0,.7); padding: 4px 6px; border-radius: 6px; pointer-events: none; white-space: pre-wrap; display: none; }
+</style>
+</head>
+<body>
+<video id="video" playsinline muted></video>
+<canvas id="gl"></canvas>
+<svg id="lines"></svg>
+<div id="labels"></div>
+
+<div class="bar">
+  <button id="btnAR">📷 AR по QR</button>
+  <button id="btnView" class="active">⚛ Без QR (3D)</button>
+  <span id="objBtns"></span>
+  <button id="btnLabels" class="active">🏷 Подписи</button>
+  <button id="btnInfo">ℹ Описание</button>
+  <button id="btnQR">QR-коды</button>
+</div>
+<div id="status"></div>
+<div id="dbg"></div>
+
+<div id="info">
+  <button id="infoClose">✕</button>
+  <h2 id="infoTitle"></h2>
+  <p id="infoText"></p>
+  <div id="formula"></div>
+  <div id="parts"></div>
+  <div id="partDesc"></div>
+</div>
+
+<div id="modal">
+  <button id="closeQR">✕ Закрыть</button>
+  <p style="margin-top:12px">Распечатай или выведи на второй экран. Наведи камеру — появится 3D-объект.</p>
+  <div class="grid" id="qrGrid"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" onerror="var s=document.createElement('script');s.src='https://unpkg.com/jsqr@1.4.0/dist/jsQR.js';document.head.appendChild(s)"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+/* ============ 1. Данные: что зашито в QR-кодах ============ */
+// Текст внутри QR-кода должен совпадать с ключом: SLIT, GRATING, WAVES
+const INFO = {
+  SLIT:    { short: 'Щель', title: 'Дифракция света на одной щели',
+             text: 'Лазерный луч проходит через очень узкую щель и расходится за ней. На экране вместо одной полоски возникает широкий яркий максимум и более слабые боковые. Чем уже щель, тем шире картина.',
+             formula: 'a·sinθ = m·λ   (минимумы, m = ±1, ±2…)' },
+  GRATING: { short: 'Решётка', title: 'Дифракционная решётка',
+             text: 'Множество одинаковых щелей. Белый свет раскладывается в спектр: красный отклоняется сильнее, фиолетовый слабее. Нулевой максимум остаётся белым.',
+             formula: 'd·sinθ = m·λ   (d = 1,67 мкм)' },
+  WAVES:   { short: 'Волны на воде', title: 'Дифракция волн на воде',
+             text: 'Волна проходит через отверстие в преграде и расходится за ним полукругами, заходя в область «тени». Это хорошо заметно, когда размер щели сравним с длиной волны.',
+             formula: 'a ≈ λ  — дифракция заметна;   v = λ·f' }
+};
+const KEYS = Object.keys(INFO);
+
+/* ============ 2. Three.js: сцена ============ */
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+const dl = new THREE.DirectionalLight(0xffffff, 0.9); dl.position.set(3, 5, 6); scene.add(dl);
+
+let W = innerWidth, H = innerHeight;
+const camView = new THREE.PerspectiveCamera(45, W / H, 0.1, 100); camView.position.z = 4.5;
+const camAR = new THREE.OrthographicCamera(-W/2, W/2, H/2, -H/2, -2000, 2000);
+camAR.position.z = 500;
+
+function mat(color, opts = {}) {
+  return new THREE.MeshStandardMaterial(Object.assign({ color, roughness: 0.45, metalness: 0.2 }, opts));
+}
+const parts = {};      // parts[KEY] = [{name, desc, meshes, i, p}]
+const updaters = {};   // updaters[KEY](t) — анимация
+function part(key, name, desc, meshes, opt = {}) {
+  (parts[key] = parts[key] || []).push({ name, desc, meshes, i: opt.i || 0, p: opt.p || null });
+}
+
+/* --- Дифракция на щели --- */
+function buildSlit() {
+  const g = new THREE.Group();
+  const laser = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.4, 20), mat(0x455a64, { metalness: 0.6 }));
+  laser.rotation.z = Math.PI / 2; laser.position.x = -1.2;
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.8, 6), mat(0xff1744, { emissive: 0xff1744, emissiveIntensity: 0.6 }));
+  beam.rotation.z = Math.PI / 2; beam.position.x = -0.6;
+  const bt = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.8, 0.4), mat(0x37474f));
+  const bb = bt.clone(); bt.position.set(-0.2, 0.47, 0); bb.position.set(-0.2, -0.47, 0);
+  const screen = new THREE.Mesh(new THREE.BoxGeometry(0.03, 1.7, 0.7), mat(0xeceff1, { roughness: 0.9 }));
+  screen.position.x = 1.1;
+  g.add(laser, beam, bt, bb, screen);
+  part('SLIT', 'Лазер', 'Источник монохроматического света: все волны имеют одну длину λ и идут «в такт» (когерентны).', [laser, beam]);
+  part('SLIT', 'Щель', 'Очень узкая: ширина a порядка длины волны. Каждая точка щели становится источником вторичных волн (принцип Гюйгенса).', [bt, bb]);
+
+  const lines = [], arcs = [], amats = [];
+  for (let k = 0; k < 3; k++) {
+    const l = new THREE.Mesh(new THREE.BoxGeometry(0.012, 1.5, 0.012), mat(0xff8a80, { emissive: 0x551111 }));
+    const am = mat(0xff5252, { emissive: 0x551111, transparent: true });
+    const a = new THREE.Mesh(new THREE.TorusGeometry(1, 0.008, 6, 48, Math.PI), am);
+    a.rotation.z = -Math.PI / 2; a.position.x = -0.2;
+    g.add(l, a); lines.push(l); arcs.push(a); amats.push(am);
+  }
+  part('SLIT', 'Волновые фронты', 'Перед щелью волны плоские. За щелью они становятся расходящимися полукруглыми: свет «заворачивает» за края. Это и есть дифракция.', lines.concat(arcs));
+  part('SLIT', 'Экран', 'На нём видна дифракционная картина.', [screen]);
+
+  const bars = [], N = 41;
+  for (let j = 0; j < N; j++) {
+    const y = (j - 20) * 0.036, b = Math.PI * y / 0.3;
+    const I = Math.abs(y) < 1e-6 ? 1 : Math.pow(Math.sin(b) / b, 2);
+    const w = 0.02 + 0.55 * I;
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, 0.034, 0.5), mat(0xff1744, { emissive: 0xff1744, emissiveIntensity: 0.25 + 0.75 * I }));
+    m.position.set(1.085 - w / 2, y, 0); g.add(m); bars.push(m);
+  }
+  part('SLIT', 'Главный максимум', 'Самая яркая и широкая полоса в центре. Длина полоски на графике показывает яркость в этой точке экрана.', bars, { i: 20 });
+  const mins = [-0.3, 0.3].map(y => {
+    const s = new THREE.Mesh(new THREE.SphereGeometry(0.035, 12, 10), mat(0x40c4ff, { emissive: 0x0277bd }));
+    s.position.set(1.09, y, 0); g.add(s); return s;
+  });
+  part('SLIT', 'Минимумы', 'Тёмные места: волны от разных частей щели гасят друг друга (a·sinθ = mλ). Между ними идут слабые боковые максимумы.', mins);
+
+  updaters.SLIT = t => {
+    lines.forEach((l, k) => l.position.set(-1.0 + ((t * 0.35 + k / 3) % 1) * 0.8, 0, 0));
+    arcs.forEach((a, k) => { const u = (t * 0.35 + k / 3) % 1; a.scale.setScalar(0.02 + u * 1.25); amats[k].opacity = 1 - u; });
+  };
+  g.position.x = 0.12;
+  const o = new THREE.Group(); o.add(g); o.scale.setScalar(0.62); return o;
+}
+
+/* --- Дифракционная решётка --- */
+function buildGrating() {
+  const g = new THREE.Group();
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 1.0, 6), mat(0xffffff, { emissive: 0xffffff, emissiveIntensity: 0.8 }));
+  beam.rotation.z = Math.PI / 2; beam.position.x = -0.5;
+  const plate = new THREE.Mesh(new THREE.BoxGeometry(0.04, 1.2, 0.6), mat(0x90caf9, { transparent: true, opacity: 0.35 }));
+  const strokes = [plate];
+  for (let i = 0; i < 9; i++) {
+    const s = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.06, 0.62), mat(0x263238));
+    s.position.y = (i - 4) * 0.13; g.add(s); strokes.push(s);
+  }
+  const L = 0.95, d = 1.67;
+  const screen = new THREE.Mesh(new THREE.BoxGeometry(0.03, 2.5, 0.7), mat(0x263238, { roughness: 0.9 }));
+  screen.position.x = L + 0.03;
+  g.add(beam, plate, screen);
+  part('GRATING', 'Белый луч', 'Белый свет — смесь всех цветов, то есть всех длин волн от 0,40 до 0,65 мкм.', [beam]);
+  part('GRATING', 'Решётка', 'Прозрачная пластина с множеством тонких штрихов (здесь 9; в реальности сотни на 1 мм). Расстояние между штрихами — период d.', strokes);
+
+  const cols = [[0.40, 0x8e24ff], [0.46, 0x2979ff], [0.53, 0x00e676], [0.58, 0xffd600], [0.65, 0xff1744]];
+  const spots = [];
+  const ray = (th, color) => {
+    const m = mat(color, { emissive: color, emissiveIntensity: 0.8, transparent: true, opacity: 0.85 });
+    const c = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, L / Math.cos(th), 6), m);
+    c.rotation.z = th - Math.PI / 2; c.position.set(L / 2, L * Math.tan(th) / 2, 0);
+    const s = new THREE.Mesh(new THREE.SphereGeometry(0.05, 14, 10), m);
+    s.position.set(L, L * Math.tan(th), 0); s.scale.x = 0.4;
+    g.add(c, s); spots.push(s); return [c, s];
+  };
+  const zero = ray(0, 0xffffff);
+  const orders = { 1: [], 2: [] };
+  [1, 2].forEach(m => [1, -1].forEach(sg => cols.forEach(([lam, col]) => {
+    orders[m].push(...ray(sg * Math.asin(m * lam / d), col));
+  })));
+  part('GRATING', 'Нулевой максимум', 'Прямой луч (m = 0). Все цвета идут без отклонения, поэтому пятно остаётся белым.', zero, { i: 1 });
+  part('GRATING', 'Спектр 1-го порядка', 'Красный (длиннее λ) отклоняется сильнее фиолетового: при m = 1 красный ≈ 23°, фиолетовый ≈ 14°.', orders[1], { i: 5 });
+  part('GRATING', 'Спектр 2-го порядка', 'Тот же спектр, но шире и с большими углами (m = 2): красный ≈ 51°, фиолетовый ≈ 29°.', orders[2], { i: 5 });
+  part('GRATING', 'Экран', 'Здесь видны цветные дифракционные максимумы.', [screen]);
+  updaters.GRATING = t => spots.forEach((s, i) => { s.scale.y = s.scale.z = 1 + 0.15 * Math.sin(t * 3 + i); });
+  const o = new THREE.Group(); o.add(g); o.scale.setScalar(0.62); return o;
+}
+
+/* --- Волны на воде (ванна с волнами) --- */
+function buildWaves() {
+  const g = new THREE.Group();
+  const SX = 2.4, SY = 2.0, NX = 60, NY = 50, a = 0.5;
+  const geo = new THREE.PlaneGeometry(SX, SY, NX, NY);
+  const water = new THREE.Mesh(geo, mat(0x2196f3, { emissive: 0x0a2a4a, roughness: 0.25, metalness: 0.1, side: THREE.DoubleSide }));
+  const bl = 1 - a / 2;
+  const w1 = new THREE.Mesh(new THREE.BoxGeometry(0.07, bl, 0.16), mat(0x8d6e63));
+  const w2 = w1.clone(); w1.position.set(0, a / 2 + bl / 2, 0.06); w2.position.set(0, -(a / 2 + bl / 2), 0.06);
+  const gap = new THREE.Mesh(new THREE.BoxGeometry(0.02, a, 0.18), mat(0xffd36b, { emissive: 0xffd36b, emissiveIntensity: 0.4, transparent: true, opacity: 0.3 }));
+  gap.position.z = 0.07;
+  const arrow = (x, y, ang) => {
+    const c = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.2, 10), mat(0xffffff, { emissive: 0x666666 }));
+    c.position.set(x, y, 0.14); c.rotation.z = ang - Math.PI / 2; g.add(c); return c;
+  };
+  const inArr = [arrow(-0.95, 0.5, 0), arrow(-0.95, -0.5, 0)];
+  const outArr = [-0.7, 0, 0.7].map(p => arrow(0.9 * Math.cos(p), 0.9 * Math.sin(p), p));
+  g.add(water, w1, w2, gap);
+  part('WAVES', 'Падающие волны', 'Плоские волны идут слева направо. Длина волны λ — расстояние между соседними гребнями.', inArr);
+  part('WAVES', 'Преграда', 'Стенка, которая не пропускает волны. Они отражаются и гасятся.', [w1, w2]);
+  part('WAVES', 'Щель', 'Размер a сравним с λ, поэтому волна не идёт прямым пучком, а расходится.', [gap]);
+  part('WAVES', 'Дифрагированные волны', 'За щелью волны расходятся полукругами и заходят в область «тени» за преградой.', outArr);
+  part('WAVES', 'Вода', 'Высота поверхности считается как сумма вторичных волн от точек щели (принцип Гюйгенса).', [water]);
+
+  const pos = geo.attributes.position, k = 2 * Math.PI / 0.45, om = 3.0, A = 0.07, S = 7, srcs = [];
+  for (let i = 0; i < S; i++) srcs.push(-a / 2 + a * (i + 0.5) / S);
+  updaters.WAVES = t => {
+    for (let n = 0; n < pos.count; n++) {
+      const x = pos.getX(n), y = pos.getY(n); let h = 0;
+      if (Math.abs(x) <= 0.035) h = Math.abs(y) < a / 2 ? A * Math.cos(k * x - om * t) : 0;
+      else if (x < 0) h = A * Math.cos(k * x - om * t);
+      else {
+        for (let i = 0; i < S; i++) {
+          const r = Math.hypot(x, y - srcs[i]);
+          h += Math.cos(k * r - om * t) * (1 + x / r) / 2 / Math.sqrt(1 + 3 * r);
+        }
+        h *= A / S;
+      }
+      pos.setZ(n, h);
+    }
+    pos.needsUpdate = true; geo.computeVertexNormals();
+  };
+  g.rotation.x = -0.99;
+  const o = new THREE.Group(); o.add(g); o.scale.setScalar(0.6); return o;
+}
+
+const builders = { SLIT: buildSlit, GRATING: buildGrating, WAVES: buildWaves };
+
+const wrappers = {}, models = {};
+KEYS.forEach(k => {
+  const w = new THREE.Group(), m = builders[k]();
+  const tilt = new THREE.Group(); tilt.rotation.x = 0.35; tilt.add(m);
+  w.add(tilt); w.visible = false; scene.add(w);
+  wrappers[k] = w; models[k] = m;
+  if (updaters[k]) updaters[k](0);
+});
+
+/* ============ 3. Интерфейс ============ */
+const $ = id => document.getElementById(id);
+const video = $('video'), statusEl = $('status');
+let mode = 'view', current = 'SLIT', camStarted = false;
+function setStatus(t) { statusEl.textContent = t || ''; statusEl.style.top = (document.querySelector('.bar').offsetHeight + 8) + 'px'; }
+const dbg = { frames: 0, decoded: 0, last: '', err: '' };
+function updDbg() { const d = $('dbg'); d.style.display = mode === 'ar' ? 'block' : 'none';
+  d.textContent = 'jsQR: ' + (typeof jsQR) + ' | видео: ' + video.videoWidth + 'x' + video.videoHeight + ' | кадров: ' + dbg.frames + ' | QR найдено: ' + dbg.decoded + ' | последний: ' + dbg.last + (dbg.err ? ' | ОШИБКА: ' + dbg.err : ''); }
+
+function highlight(key, idx) {
+  parts[key].forEach((p, i) => p.meshes.forEach(m => {
+    if (m.material.emissive && !m.userData.baseEm) m.userData.baseEm = m.material.emissive.getHex();
+    if (m.material.emissive) m.material.emissive.setHex(i === idx ? 0x777700 : (m.userData.baseEm || 0));
+  }));
+}
+
+function showInfo(key) {
+  current = key;
+  $('infoTitle').textContent = INFO[key].title;
+  $('infoText').textContent = INFO[key].text;
+  $('formula').textContent = INFO[key].formula;
+  $('partDesc').textContent = 'Нажми на часть, чтобы подсветить её 👇';
+  const box = $('parts'); box.innerHTML = '';
+  parts[key].forEach((p, i) => {
+    const b = document.createElement('button');
+    b.textContent = p.name;
+    b.onclick = () => { highlight(key, i); $('partDesc').textContent = p.name + ': ' + p.desc; };
+    box.appendChild(b);
+  });
+  highlight(key, -1);
+  document.querySelectorAll('#objBtns button').forEach(b => b.classList.toggle('active', b.dataset.k === key));
+}
+
+KEYS.forEach(k => {
+  const b = document.createElement('button');
+  b.textContent = INFO[k].short; b.dataset.k = k;
+  b.onclick = () => setViewObject(k);
+  $('objBtns').appendChild(b);
+});
+
+function setViewObject(k) {
+  showInfo(k);
+  KEYS.forEach(x => wrappers[x].visible = (mode === 'view' && x === k));
+  if (mode === 'view') { wrappers[k].position.set(0, 0, 0); wrappers[k].scale.setScalar(1); wrappers[k].rotation.z = 0; }
+}
+
+async function setMode(m) {
+  mode = m;
+  $('btnAR').classList.toggle('active', m === 'ar');
+  $('btnView').classList.toggle('active', m === 'view');
+  $('objBtns').style.display = m === 'view' ? 'inline-flex' : 'none';
+  if (m === 'view') {
+    video.style.display = 'none'; setStatus('');
+    setViewObject(current);
+  } else {
+    KEYS.forEach(x => wrappers[x].visible = false);
+    video.style.display = 'block'; const ok = await startCamera();
+    if (!ok) { const msg = statusEl.textContent; await setMode('view'); setStatus(msg); return; }
+    video.style.display = 'block';
+    setStatus('Наведи камеру на QR-код (SLIT / GRATING / WAVES)');
+  }
+}
+
+async function startCamera() {
+  if (camStarted) return true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    video.srcObject = stream; await video.play(); camStarted = true; return true;
+  } catch (e) {
+    setStatus('Камера недоступна (' + (e.name || 'ошибка') + '). Включён режим без QR. Для камеры нужен HTTPS или localhost.');
+    return false;
+  }
+}
+
+$('btnInfo').onclick = () => $('info').classList.toggle('open');
+$('infoClose').onclick = () => $('info').classList.remove('open');
+let labelsOn = true;
+$('btnLabels').onclick = () => { labelsOn = !labelsOn; $('btnLabels').classList.toggle('active', labelsOn); };
+
+/* Подписи частей поверх объекта */
+const svgNS = 'http://www.w3.org/2000/svg';
+KEYS.forEach(k => parts[k].forEach((p, idx) => {
+  p.el = document.createElement('div'); p.el.className = 'label'; p.el.textContent = p.name;
+  p.el.onclick = () => {
+    if (current !== k) showInfo(k);
+    highlight(k, idx);
+    $('partDesc').textContent = p.name + ': ' + p.desc;
+    $('info').classList.add('open');
+  };
+  $('labels').appendChild(p.el);
+  p.line = document.createElementNS(svgNS, 'line');
+  p.line.setAttribute('stroke', '#ffd36b'); p.line.setAttribute('stroke-width', '1.5');
+  p.line.style.display = 'none';
+  $('lines').appendChild(p.line);
+}));
+
+const _v = new THREE.Vector3();
+function toScreen3(v, cam) { _v.copy(v).project(cam); return { x: (_v.x * 0.5 + 0.5) * W, y: (-_v.y * 0.5 + 0.5) * H }; }
+function updateLabels(cam) {
+  KEYS.forEach(k => {
+    const w = wrappers[k], show = labelsOn && w.visible;
+    if (!show) { parts[k].forEach(p => { p.el.style.display = 'none'; p.line.style.display = 'none'; }); return; }
+    const c = toScreen3(w.getWorldPosition(new THREE.Vector3()), cam);
+    parts[k].forEach((p, idx) => {
+      const m = p.meshes[Math.min(p.i, p.meshes.length - 1)];
+      const wp = p.p ? m.localToWorld(p.p.clone()) : m.getWorldPosition(new THREE.Vector3());
+      const s = toScreen3(wp, cam);
+      let dx = s.x - c.x, dy = s.y - c.y, len = Math.hypot(dx, dy);
+      if (len < 10) { const a = idx * 2.4 + 0.5; dx = Math.cos(a); dy = Math.sin(a); len = 1; }
+      dx /= len; dy /= len;
+      const R = mode === 'view' ? 70 : 55;
+      const lx = s.x + dx * R, ly = s.y + dy * R;
+      p.el.style.display = 'block';
+      p.el.style.transform = `translate(${lx}px, ${ly}px) translate(-50%, -50%)`;
+      p.line.style.display = 'block';
+      p.line.setAttribute('x1', s.x); p.line.setAttribute('y1', s.y);
+      p.line.setAttribute('x2', lx); p.line.setAttribute('y2', ly);
+    });
+  });
+}
+
+$('btnAR').onclick = () => setMode('ar');
+$('btnView').onclick = () => setMode('view');
+
+/* Генерация QR-кодов для печати */
+$('btnQR').onclick = () => {
+  const grid = $('qrGrid');
+  if (!grid.children.length) KEYS.forEach(k => {
+    const card = document.createElement('div'); card.className = 'card';
+    const q = document.createElement('div'); q.className = 'qr';
+    card.appendChild(q); card.appendChild(document.createTextNode(k + ' — ' + INFO[k].short));
+    grid.appendChild(card);
+    new QRCode(q, { text: k, width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M });
+  });
+  $('modal').style.display = 'block';
+};
+$('closeQR').onclick = () => $('modal').style.display = 'none';
+
+/* Управление в 3D-режиме: вращение и зум */
+let dragging = false, lx = 0, ly = 0, userRot = { x: 0, y: 0 }, autoSpin = true;
+canvas.addEventListener('pointerdown', e => { if (mode !== 'view') return; dragging = true; autoSpin = false; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => { if (!dragging) return; userRot.y += (e.clientX - lx) * 0.01; userRot.x += (e.clientY - ly) * 0.01; lx = e.clientX; ly = e.clientY; });
+canvas.addEventListener('pointerup', () => dragging = false);
+canvas.addEventListener('wheel', e => { camView.position.z = Math.min(9, Math.max(2, camView.position.z + e.deltaY * 0.005)); });
+
+/* ============ 4. Распознавание QR ============ */
+const scan = document.createElement('canvas'), sctx = scan.getContext('2d', { willReadFrequently: true });
+const tracks = {};
+let lastScan = 0, lastBad = '', lastBadT = -9999;
+
+function scanFrame(now) {
+  if (now - lastScan < 90 || video.videoWidth === 0) return;
+  lastScan = now; dbg.frames++;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const k = Math.min(1, 800 / vw);
+  scan.width = Math.round(vw * k); scan.height = Math.round(vh * k);
+  sctx.drawImage(video, 0, 0, scan.width, scan.height);
+  const s = Math.max(W / vw, H / vh), ox = (W - vw * s) / 2, oy = (H - vh * s) / 2;
+  const toScreen = p => ({ x: p.x / k * s + ox, y: p.y / k * s + oy });
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const img = sctx.getImageData(0, 0, scan.width, scan.height);
+    const code = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+    if (!code) break;
+    const l = code.location, c = [l.topLeftCorner, l.topRightCorner, l.bottomRightCorner, l.bottomLeftCorner];
+    sctx.fillStyle = '#808080'; sctx.beginPath();
+    c.forEach((p, i) => i ? sctx.lineTo(p.x, p.y) : sctx.moveTo(p.x, p.y)); sctx.closePath();
+    sctx.lineWidth = 12; sctx.strokeStyle = '#808080'; sctx.stroke(); sctx.fill();
+
+    dbg.decoded++; dbg.last = code.data;
+    const key = code.data.trim().toUpperCase();
+    if (!INFO[key]) { lastBad = code.data; lastBadT = now; continue; }
+    const sc = c.map(toScreen);
+    const cx = sc.reduce((a, p) => a + p.x, 0) / 4, cy = sc.reduce((a, p) => a + p.y, 0) / 4;
+    const dx = sc[1].x - sc[0].x, dy = sc[1].y - sc[0].y;
+    const t = tracks[key];
+    const nt = { x: cx, y: cy, size: Math.hypot(dx, dy), angle: Math.atan2(dy, dx), last: now };
+    if (t && now - t.last < 600) {
+      nt.x = t.x + (nt.x - t.x) * 0.5; nt.y = t.y + (nt.y - t.y) * 0.5;
+      nt.size = t.size + (nt.size - t.size) * 0.4;
+      let da = nt.angle - t.angle; da = Math.atan2(Math.sin(da), Math.cos(da)); nt.angle = t.angle + da * 0.5;
+    }
+    tracks[key] = nt;
+    if (current !== key) showInfo(key);
+  }
+}
+
+/* ============ 5. Главный цикл ============ */
+function resize() {
+  W = innerWidth; H = innerHeight;
+  renderer.setSize(W, H, false);
+  camView.aspect = W / H; camView.updateProjectionMatrix();
+  camAR.left = -W / 2; camAR.right = W / 2; camAR.top = H / 2; camAR.bottom = -H / 2; camAR.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+function idleYaw(k, t) { return Math.sin(t * 0.5) * 0.7; }
+
+function loop(now) {
+  requestAnimationFrame(loop);
+  const t = now / 1000;
+  KEYS.forEach(k => { if (wrappers[k].visible && updaters[k]) updaters[k](t); });
+  if (mode === 'ar') {
+    try { scanFrame(now); } catch (e) { dbg.err = e.message; }
+    let any = false;
+    KEYS.forEach(k => {
+      const tr = tracks[k], w = wrappers[k];
+      if (tr && now - tr.last < 500) {
+        any = true; w.visible = true;
+        w.position.set(tr.x - W / 2, H / 2 - tr.y, 0);
+        w.scale.setScalar(tr.size * 0.6);
+        w.rotation.z = -tr.angle;
+        models[k].rotation.y = idleYaw(k, t);
+      } else w.visible = false;
+    });
+    setStatus(any ? '' : (now - lastBadT < 1500
+      ? 'QR прочитан, но текст «' + lastBad + '» не подходит. Нужен: SLIT / GRATING / WAVES'
+      : 'Наведи камеру на QR-код (SLIT / GRATING / WAVES)'));
+    renderer.render(scene, camAR); updDbg();
+    updateLabels(camAR);
+  } else {
+    const m = models[current];
+    if (autoSpin) m.rotation.y = idleYaw(current, t); else { m.rotation.y = userRot.y; m.rotation.x = userRot.x; }
+    renderer.render(scene, camView);
+    updateLabels(camView);
+  }
+}
+setViewObject('SLIT');
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
